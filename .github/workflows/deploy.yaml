@@ -1,0 +1,89 @@
+name: Deploy to EC2
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: GHCR tag (prefer full commit SHA) or sha256 digest
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: helpdesk-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate image selector
+        env:
+          SELECTOR: ${{ inputs.image }}
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$SELECTOR" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "APP_IMAGE=$repo@$SELECTOR" >> "$GITHUB_ENV"
+          elif [[ "$SELECTOR" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "APP_IMAGE=$repo:$SELECTOR" >> "$GITHUB_ENV"
+          else
+            echo "::error::Expected a tag or sha256 digest only"
+            exit 1
+          fi
+      - name: Wait for temporary SSH access and deploy
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || exit 1
+          dir=$(mktemp -d)
+          trap 'rm -f "$dir/key" "$dir/hosts" && rmdir "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > "$dir/hosts"
+          unset SSH_KEY KNOWN_HOSTS
+          opts=(-i "$dir/key" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5
+                -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/hosts" -o GlobalKnownHostsFile=/dev/null)
+          ip=$(curl -4fsS --max-time 15 https://checkip.amazonaws.com)
+          [[ "$ip" =~ ^[0-9.]+$ ]]
+          echo "::notice::Temporarily allow TCP 22 from $ip/32 in the EC2 security group. Remove it after this run."
+          remote="ubuntu@$HOST"
+          for attempt in {1..40}; do
+            if ssh -4 "${opts[@]}" "$remote" 'mkdir -p -m 700 ~/helpdesk'; then
+              break
+            fi
+            if (( attempt == 40 )); then
+              echo "::error::SSH unavailable. Check the security group, host key, user and deploy key."
+              exit 1
+            fi
+            sleep 10
+          done
+          scp -4 "${opts[@]}" compose.prod.yaml "$remote:helpdesk/candidate.yaml"
+          ssh -4 "${opts[@]}" "$remote" "bash -se -- '$APP_IMAGE'" <<'REMOTE'
+          set -euo pipefail
+          cd ~/helpdesk
+          test -s .env || { echo "Missing ~/helpdesk/.env" >&2; exit 1; }
+          chmod 600 .env
+          export APP_IMAGE="$1"
+          dc() { docker compose --project-name helpdesk-prod --env-file .env -f candidate.yaml "$@"; }
+          trap 'echo "Deployment failed. Inspect service state and logs on EC2." >&2; dc ps -a || true' ERR
+          dc config --quiet
+          dc pull app
+          dc up -d --no-build --wait --wait-timeout 300
+          curl -fsS --max-time 10 http://127.0.0.1:8080/actuator/health | jq -e '.status == "UP"'
+          mv candidate.yaml compose.prod.yaml
+          printf 'APP_IMAGE=%s\n' "$APP_IMAGE" > image.env
+          REMOTE
+          printf '### Healthy deployment\n`%s`\n' "$APP_IMAGE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Report failed deployment
+        if: failure()
+        run: echo "::error::Deployment failed. Check the failed step and docs/deployment.md before retrying or rolling back."

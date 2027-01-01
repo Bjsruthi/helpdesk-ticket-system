@@ -1,0 +1,104 @@
+name: CI
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    outputs:
+      artifact: ${{ steps.export.outputs.artifact }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROJECT_NAME: helpdeskci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Verify with Maven
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -ntp clean verify
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: jacoco
+          path: target/site/jacoco/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Generate disposable database passwords
+        run: |
+          for key in MYSQL_PASSWORD MYSQL_ROOT_PASSWORD; do
+            value=$(openssl rand -hex 24)
+            echo "::add-mask::$value"
+            echo "$key=$value" >> "$GITHUB_ENV"
+          done
+      - name: Build and test the application with MySQL
+        id: smoke
+        run: |
+          docker compose config --quiet
+          docker compose build app
+          docker compose up -d --no-build --wait --wait-timeout 300
+          curl -fsS http://127.0.0.1:8080/actuator/health | jq -e '.status == "UP"'
+          curl -fsS http://127.0.0.1:8080/api/tickets | jq -e 'type == "array"'
+      - name: Remove disposable CI resources
+        if: always() && steps.smoke.outcome != 'skipped'
+        run: |
+          docker compose ps -a || true
+          docker compose down --volumes --remove-orphans
+      - name: Export tested image
+        id: export
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          docker save helpdeskci-app:latest -o tested.tar
+          echo "artifact=tested-image-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        with:
+          name: ${{ steps.export.outputs.artifact }}
+          path: tested.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.verify.outputs.artifact }}
+      - name: Publish tested image
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker load -i tested.tar
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          for tag in "$GITHUB_SHA" latest; do
+            docker tag helpdeskci-app:latest "$image:$tag"
+            docker push "$image:$tag"
+          done
+          digest=$(docker image inspect "$image:$GITHUB_SHA" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep -F "$image@sha256:" | head -1)
+          test -n "$digest"
+          printf '### Published image\n- `%s:latest`\n- `%s:%s`\n- `%s`\n' "$image" "$image" "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
